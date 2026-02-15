@@ -1,0 +1,458 @@
+from kivymd.app import MDApp
+from kivymd.uix.screen import Screen
+from kivymd.uix.screenmanager import MDScreenManager
+from kivy.uix.screenmanager import FadeTransition, SlideTransition
+from kivymd.uix.boxlayout import MDBoxLayout
+from kivymd.uix.floatlayout import MDFloatLayout
+from kivymd.uix.label import MDLabel
+from kivymd.uix.textfield import MDTextField
+from kivymd.uix.toolbar import MDTopAppBar
+from kivymd.uix.list import MDList, ThreeLineAvatarListItem, IconLeftWidget, OneLineIconListItem
+from kivymd.uix.refreshlayout import MDScrollViewRefreshLayout
+from kivymd.uix.dialog import MDDialog
+from kivymd.uix.button import MDRaisedButton, MDFloatingActionButton
+from kivy.uix.scrollview import ScrollView
+from kivy.core.window import Window
+from kivy.uix.widget import Widget
+from kivy.uix.behaviors import ButtonBehavior
+from kivy.graphics import Color, Line, RoundedRectangle
+from kivy.clock import Clock, mainthread
+from kivy.core.clipboard import Clipboard
+
+import socket
+import threading
+import json
+import hashlib
+import base64
+from cryptography.fernet import Fernet
+
+# --- GLOBAL SİSTEM AYARLARI ---
+Window.softinput_mode = "" 
+
+# GÖLGE SUNUCU (Mi 5s Plus) TAILSCALE BİLGİLERİ
+SERVER_IP = "100.124.25.49" 
+SERVER_PORT = 5555
+
+# --- ŞİFRELEME KASASI ---
+class KryptexVault:
+    def __init__(self):
+        self._cipher = None
+        self.is_unlocked = False
+
+    def unlock_vault(self, user_pin):
+        digest = hashlib.sha256(user_pin.encode()).digest()
+        key = base64.urlsafe_b64encode(digest)
+        self._cipher = Fernet(key)
+        self.is_unlocked = True
+
+    def lock_vault(self):
+        self._cipher = None
+        self.is_unlocked = False
+
+    def encrypt_msg(self, plain_text):
+        if not self.is_unlocked: return ""
+        return self._cipher.encrypt(plain_text.encode()).decode('utf-8')
+
+    def decrypt_msg(self, cipher_text):
+        if not self.is_unlocked: 
+            return "ENCRYPTED_DATA_LOCKED"
+        try:
+            return self._cipher.decrypt(cipher_text.encode()).decode('utf-8')
+        except:
+            return "[DECRYPTION FAILED - WRONG KEY]"
+
+# --- ADMIN PANELİ İÇERİĞİ ---
+class AdminPanelContent(MDBoxLayout):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.orientation = "vertical"
+        self.spacing = "12dp"
+        self.size_hint_y = None
+        self.height = "400dp"
+        
+        self.code_label = MDLabel(text="---", halign="center", font_style="H5", theme_text_color="Custom", text_color=(0, 1, 0, 1))
+        self.add_widget(self.code_label)
+        
+        btns = MDBoxLayout(spacing="10dp", size_hint_y=None, height="50dp")
+        btns.add_widget(MDRaisedButton(text="GENERATE", on_release=lambda x: MDApp.get_running_app().generate_invite()))
+        btns.add_widget(MDRaisedButton(text="COPY", on_release=lambda x: Clipboard.copy(self.code_label.text)))
+        self.add_widget(btns)
+        
+        self.scroll = ScrollView()
+        self.list = MDList()
+        self.scroll.add_widget(self.list)
+        self.add_widget(MDLabel(text="Active Invites:", font_style="Caption"))
+        self.add_widget(self.scroll)
+
+    @mainthread 
+    def refresh_list(self, data):
+        self.list.clear_widgets()
+        for i in data:
+            c = (0, 1, 0, 1) if i['status'] == 'unused' else (0.5, 0.5, 0.5, 1)
+            icon = "key-variant" if i['status'] == 'unused' else "key-remove"
+            row = OneLineIconListItem(text=f"{i['code']} [{i['status']}]", theme_text_color="Custom", text_color=c)
+            row.add_widget(IconLeftWidget(icon=icon, theme_text_color="Custom", text_color=c))
+            
+            if i['status'] == 'unused':
+                row.bind(on_release=lambda x, code=i['code']: MDApp.get_running_app().delete_invite(code))
+            self.list.add_widget(row)
+            
+        if data and data[-1]['status'] == 'unused': 
+            self.code_label.text = data[-1]['code']
+
+# --- AĞ YÖNETİCİSİ ---
+class KryptexNetwork:
+    def __init__(self, app_instance):
+        self.app = app_instance
+        self.client_socket = None
+        self.is_connected = False
+        self.hwid = "MI8_ADMIN_DEV_001" 
+        self.is_retrying = False 
+
+    def connect_to_server(self):
+        if self.is_connected or self.is_retrying: return
+        self.is_retrying = True
+        
+        def attempt_connection():
+            try:
+                self.client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.client_socket.settimeout(5) 
+                self.client_socket.connect((SERVER_IP, SERVER_PORT))
+                self.client_socket.settimeout(None) 
+                
+                self.is_connected = True
+                self.is_retrying = False
+                Clock.schedule_once(lambda dt: self.app.update_global_status(True), 0)
+                threading.Thread(target=self.listen_for_data, daemon=True).start()
+                
+            except Exception as e:
+                self.is_connected = False
+                self.is_retrying = False
+                Clock.schedule_once(lambda dt: self.app.update_global_status(False), 0)
+                self.schedule_reconnect()
+
+        threading.Thread(target=attempt_connection, daemon=True).start()
+
+    def listen_for_data(self):
+        while self.is_connected:
+            try:
+                data = self.client_socket.recv(4096).decode('utf-8')
+                if not data: break
+                payload = json.loads(data)
+                
+                if payload.get("type") == "auth_response":
+                    Clock.schedule_once(lambda dt: self.app.handle_auth_result(payload), 0)
+                elif payload.get("type") == "contact_list":
+                    Clock.schedule_once(lambda dt: self.app.update_contacts_ui(payload.get("data")), 0)
+                elif payload.get("type") == "message":
+                    Clock.schedule_once(lambda dt: self.app.receive_message_ui(payload), 0)
+                elif payload.get("type") == "invite_list_data":
+                    Clock.schedule_once(lambda dt: self.app.update_invite_ui(payload.get("data")), 0)
+                elif payload.get("type") == "invite_generated":
+                    Clock.schedule_once(lambda dt: self.send_data({"type": "request_invite_list"}), 0)
+            except:
+                break
+        
+        self.is_connected = False
+        Clock.schedule_once(lambda dt: self.app.update_global_status(False), 0)
+        self.schedule_reconnect()
+
+    def schedule_reconnect(self):
+        if not self.is_connected:
+            Clock.schedule_once(lambda dt: self.connect_to_server(), 3)
+
+    def send_data(self, payload_dict):
+        if self.is_connected:
+            try:
+                self.client_socket.send(json.dumps(payload_dict).encode('utf-8'))
+                return True
+            except:
+                return False
+        return False
+
+# --- GÖRSEL BİLEŞENLER ---
+class NeonButton(ButtonBehavior, MDBoxLayout):
+    def __init__(self, text, **kwargs):
+        super().__init__(**kwargs)
+        self.orientation = 'vertical'
+        self.size_hint = (0.85, None) 
+        self.height = 70 
+        self.pos_hint = {"center_x": 0.5}
+        with self.canvas.before:
+            Color(0, 1, 0, 0.05) 
+            self.rect = RoundedRectangle(size=self.size, pos=self.pos, radius=[25])
+            Color(0, 1, 0, 0.8) 
+            self.line = Line(rounded_rectangle=(self.pos[0], self.pos[1], self.size[0], self.size[1], 25), width=1.5)
+        self.bind(pos=self.update_canvas, size=self.update_canvas)
+        self.label = MDLabel(text=text, halign="center", theme_text_color="Custom", text_color=(0, 1, 0, 1), font_style="Button", bold=True)
+        self.add_widget(self.label)
+
+    def update_canvas(self, *args):
+        self.rect.pos = self.pos
+        self.rect.size = self.size
+        self.line.rounded_rectangle = (self.pos[0], self.pos[1], self.size[0], self.size[1], 25)
+
+class ChatBubble(MDBoxLayout):
+    def __init__(self, text, sender="me", **kwargs):
+        super().__init__(**kwargs)
+        self.orientation = 'vertical'
+        self.padding = [20, 15]
+        self.size_hint_x = 0.82 
+        self.adaptive_height = True 
+        if sender == "me":
+            self.pos_hint = {"right": 0.95}
+            line_color = (0, 1, 0, 0.8)
+            bg_color = (0, 1, 0, 0.08)
+        else:
+            self.pos_hint = {"x": 0.05}
+            line_color = (0.5, 0.5, 0.5, 0.8)
+            bg_color = (0.1, 0.1, 0.1, 1)
+
+        with self.canvas.before:
+            Color(*bg_color)
+            self.rect = RoundedRectangle(radius=[15, 15, 0, 15] if sender=="me" else [15, 15, 15, 0])
+            Color(*line_color)
+            self.line = Line(width=1, rounded_rectangle=(0,0,0,0, 15))
+        self.bind(pos=self.update_canvas, size=self.update_canvas)
+        self.msg_label = MDLabel(text=text, theme_text_color="Custom", text_color=(1,1,1,1) if sender!="me" else (0,1,0,1), adaptive_height=True)
+        self.add_widget(self.msg_label)
+
+    def update_canvas(self, *args):
+        self.rect.pos = self.pos
+        self.rect.size = self.size
+        self.line.rounded_rectangle = (self.pos[0], self.pos[1], self.size[0], self.size[1], 15)
+
+# --- EKRANLAR ---
+class LoginScreen(Screen):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.layout = MDBoxLayout(orientation='vertical', padding=[40, 50, 40, 60], spacing=30)
+        title = MDLabel(text="KRYPTEX CORP", halign="center", theme_text_color="Custom", text_color=(0, 1, 0, 1), font_style="H4", bold=True, size_hint_y=None, height=80)
+        self.layout.add_widget(title)
+        self.server_status_label = MDLabel(text="Dialing Shadow Terminal...", halign="center", theme_text_color="Custom", text_color=(0.5, 0.5, 0.5, 1), font_style="Caption", size_hint_y=None, height=20)
+        self.layout.add_widget(self.server_status_label)
+        self.layout.add_widget(Widget(size_hint_y=0.3))
+        
+        self.error_label = MDLabel(text="", halign="center", theme_text_color="Custom", text_color=(1, 0, 0, 1), font_style="H6", bold=True, size_hint_y=None, height=40)
+        self.layout.add_widget(self.error_label)
+        
+        self.layout.add_widget(Widget(size_hint_y=0.2))
+        self.pin_input = MDTextField(mode="fill", radius=[25, 25, 25, 25], fill_color_normal=(0.08, 0.08, 0.08, 1), size_hint_x=0.85, pos_hint={"center_x": 0.5}, password=True, hint_text="Invite Code / Master Key")
+        self.layout.add_widget(self.pin_input)
+        self.enter_btn = NeonButton(text="ENTER THE COSMIC ROOM")
+        self.enter_btn.bind(on_release=self.send_auth_request)
+        self.layout.add_widget(self.enter_btn)
+        self.layout.add_widget(Widget(size_hint_y=1))
+        self.add_widget(self.layout)
+
+    def send_auth_request(self, instance):
+        app = MDApp.get_running_app()
+        if not app.network.is_connected:
+            self.error_label.text = "TERMINAL DOWN"
+            self.error_label.text_color = (1, 0, 0, 1)
+            return
+        app.temp_pin = self.pin_input.text
+        app.network.send_data({"type": "auth_request", "code": self.pin_input.text, "hwid": app.network.hwid})
+
+class SetupKeyScreen(Screen):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.layout = MDBoxLayout(orientation='vertical', padding=[40, 50, 40, 60], spacing=30)
+        title = MDLabel(text="INVITE ACCEPTED", halign="center", theme_text_color="Custom", text_color=(0, 1, 0, 1), font_style="H5", bold=True, size_hint_y=None, height=50)
+        subtitle = MDLabel(text="Secure your vault with a personal Master Key.", halign="center", theme_text_color="Custom", text_color=(0.7, 0.7, 0.7, 1), font_style="Caption", size_hint_y=None, height=40)
+        self.layout.add_widget(title); self.layout.add_widget(subtitle)
+        self.layout.add_widget(Widget(size_hint_y=0.3))
+        self.new_key_input = MDTextField(mode="fill", radius=[25, 25, 25, 25], fill_color_normal=(0.08, 0.08, 0.08, 1), size_hint_x=0.85, pos_hint={"center_x": 0.5}, password=True, hint_text="New Master Key")
+        self.layout.add_widget(self.new_key_input)
+        self.save_btn = NeonButton(text="LOCK VAULT & ENTER")
+        self.save_btn.bind(on_release=self.save_master_key)
+        self.layout.add_widget(self.save_btn)
+        self.layout.add_widget(Widget(size_hint_y=1))
+        self.add_widget(self.layout)
+
+    def save_master_key(self, instance):
+        if len(self.new_key_input.text) < 4: return
+        app = MDApp.get_running_app()
+        new_key = self.new_key_input.text
+        app.network.send_data({"type": "set_master_key", "hwid": app.network.hwid, "new_key": hashlib.sha256(new_key.encode()).hexdigest()})
+        app.vault.unlock_vault(new_key)
+        app.network.send_data({"type": "request_contacts"})
+        self.manager.current = 'contacts'
+
+class ContactListScreen(Screen):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.base_layout = MDFloatLayout()
+        self.toolbar = MDTopAppBar(title="KRYPTEX CORP", anchor_title="left", specific_text_color=(0, 1, 0, 1), md_bg_color=(0.05, 0.05, 0.05, 1), elevation=0, pos_hint={"top": 1})
+        self.base_layout.add_widget(self.toolbar)
+        self.refresh_layout = MDScrollViewRefreshLayout(refresh_callback=self.refresh_callback, root_layout=self, size_hint=(1, None), height=Window.height - 80, pos_hint={"top": 0.9})
+        self.list_view = MDList()
+        self.list_container = MDBoxLayout(orientation='vertical', size_hint_y=None)
+        self.list_container.bind(minimum_height=self.list_container.setter('height'))
+        self.list_container.add_widget(self.list_view)
+        self.refresh_layout.add_widget(self.list_container)
+        self.base_layout.add_widget(self.refresh_layout)
+        self.add_widget(self.base_layout)
+
+    def on_enter(self):
+        app = MDApp.get_running_app()
+        exit_btn = ["logout", lambda x: self.secure_exit()]
+        
+        if app.network.hwid == "MI8_ADMIN_DEV_001":
+            self.toolbar.right_action_items = [
+                ["cog", lambda x: app.open_admin_panel()],
+                exit_btn
+            ]
+        else:
+            self.toolbar.right_action_items = [exit_btn]
+
+    def secure_exit(self):
+        app = MDApp.get_running_app()
+        app.vault.lock_vault() 
+        app.sm.current = 'login' 
+
+    def refresh_callback(self, *args):
+        MDApp.get_running_app().network.send_data({"type": "request_contacts"})
+        Clock.schedule_once(lambda dt: self.refresh_layout.refresh_done(), 1)
+
+class ChatScreen(Screen):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.current_partner = ""
+        self.layout = MDBoxLayout(orientation='vertical')
+        self.toolbar = MDTopAppBar(title="SECURE LINE", specific_text_color=(0, 1, 0, 1), md_bg_color=(0.05, 0.05, 0.05, 1), left_action_items=[["arrow-left", lambda x: self.disconnect()]])
+        self.scroll = ScrollView(); self.chat_list = MDList(padding=[10, 20], spacing=25); self.chat_list.size_hint_y = None
+        self.chat_list.bind(minimum_height=self.chat_list.setter('height')); self.scroll.add_widget(self.chat_list)
+        self.input_area = MDBoxLayout(orientation='horizontal', size_hint_y=None, height=80, padding=10, spacing=10, md_bg_color=(0.05, 0.05, 0.05, 1))
+        self.msg_input = MDTextField(hint_text="Type...", mode="round", fill_color_normal=(0.1, 0.1, 0.1, 1))
+        self.msg_input.bind(focus=self.takoz_asansoru)
+        
+        # --- GÖNDER BUTONU EKLENDİ ---
+        self.send_btn = MDFloatingActionButton(icon="send", md_bg_color=(0, 0.5, 0, 1), on_release=lambda x: MDApp.get_running_app().send_message())
+        
+        self.klavye_takozu = Widget(size_hint_y=None, height=0)
+        self.input_area.add_widget(self.msg_input)
+        self.input_area.add_widget(self.send_btn) # Buton Ekrana Yerleştirildi
+        
+        self.layout.add_widget(self.toolbar); self.layout.add_widget(self.scroll); self.layout.add_widget(self.input_area); self.layout.add_widget(self.klavye_takozu)
+        self.add_widget(self.layout)
+
+    def takoz_asansoru(self, instance, focused):
+        self.klavye_takozu.height = Window.height * 0.45 if focused else 0
+        if focused: Clock.schedule_once(lambda dt: setattr(self.scroll, 'scroll_y', 0), 0.1)
+
+    def disconnect(self): self.manager.current = 'contacts'
+
+# --- APP ---
+class KryptexApp(MDApp):
+    def build(self):
+        self.theme_cls.theme_style = "Dark"; self.theme_cls.primary_palette = "Green"
+        self.network = KryptexNetwork(self); self.vault = KryptexVault(); self.temp_pin = None
+        self.admin_dialog = None 
+        
+        self.sm = MDScreenManager(transition=FadeTransition(duration=0.5))
+        self.sm.add_widget(LoginScreen(name='login')); self.sm.add_widget(SetupKeyScreen(name='setup_key'))
+        self.sm.add_widget(ContactListScreen(name='contacts')); self.sm.add_widget(ChatScreen(name='chat'))
+        self.network.connect_to_server()
+        return self.sm
+
+    @mainthread 
+    def open_admin_panel(self):
+        if not self.admin_dialog:
+            self.admin_dialog = MDDialog(
+                title="INVITE CONTROL",
+                type="custom",
+                content_cls=AdminPanelContent(),
+                buttons=[MDRaisedButton(text="CLOSE", on_release=lambda x: self.admin_dialog.dismiss())]
+            )
+        self.network.send_data({"type": "request_invite_list"})
+        self.admin_dialog.open()
+
+    def generate_invite(self):
+        self.network.send_data({"type": "generate_invite"})
+
+    def delete_invite(self, code):
+        self.network.send_data({"type": "delete_invite", "code": code})
+        self.network.send_data({"type": "request_invite_list"})
+
+    @mainthread 
+    def update_invite_ui(self, data):
+        if self.admin_dialog:
+            self.admin_dialog.content_cls.refresh_list(data)
+
+    @mainthread 
+    def update_global_status(self, is_online):
+        login = self.sm.get_screen('login')
+        if is_online:
+            login.server_status_label.text = "SECURE LINK ACTIVE"
+            login.server_status_label.text_color = (0, 1, 0, 1)
+        else:
+            login.server_status_label.text = "CONNECTION LOST - RETRYING..."
+            login.server_status_label.text_color = (1, 0, 0, 1)
+            if self.sm.current != 'login':
+                self.sm.current = 'login'
+                self.vault.lock_vault()
+
+    @mainthread 
+    def handle_auth_result(self, payload):
+        status = payload.get("status")
+        if status == "invite_success": self.sm.current = 'setup_key'
+        elif status == "master_success":
+            self.vault.unlock_vault(self.temp_pin)
+            self.sm.get_screen('login').pin_input.text = "" 
+            self.network.send_data({"type": "request_contacts"})
+            self.sm.current = 'contacts'
+        else: 
+            error_label = self.sm.get_screen('login').error_label
+            error_label.text = "ACCESS DENIED"
+            error_label.text_color = (1, 0, 0, 1) 
+
+    @mainthread 
+    def update_contacts_ui(self, data):
+        lv = self.sm.get_screen('contacts').list_view
+        lv.clear_widgets()
+        for p in data:
+            # --- HAYALET MOD: KENDİMİZİ GÖRMEMEK İÇİN FİLTRE EKLENDİ ---
+            if p.get("name") == self.network.hwid or p.get("hwid") == self.network.hwid:
+                continue
+                
+            item = ThreeLineAvatarListItem(text=p["name"], secondary_text=p["status"], on_release=lambda x, n=p["name"]: self.open_chat(n))
+            item.add_widget(IconLeftWidget(icon="cellphone-lock", theme_text_color="Custom", text_color=(0,1,0,1)))
+            lv.add_widget(item)
+
+    def open_chat(self, name):
+        c = self.sm.get_screen('chat'); c.current_partner = name; c.toolbar.title = f"LINE: {name}"
+        self.sm.current = 'chat'
+
+    # --- MESAJLAŞMA MOTORLARI (GERİ GETİRİLDİ) ---
+    @mainthread
+    def receive_message_ui(self, payload):
+        chat_screen = self.sm.get_screen('chat')
+        encrypted_text = payload.get("text", "")
+        decrypted_text = self.vault.decrypt_msg(encrypted_text)
+        
+        # Sadece açık olan ekrandaki partnerden mesaj geliyorsa yansıt
+        if chat_screen.current_partner == payload.get("sender"):
+            chat_screen.chat_list.add_widget(ChatBubble(text=decrypted_text, sender="other"))
+
+    @mainthread
+    def send_message(self):
+        chat_screen = self.sm.get_screen('chat')
+        raw_msg = chat_screen.msg_input.text
+        if not raw_msg: return
+        
+        encrypted_msg = self.vault.encrypt_msg(raw_msg)
+        payload = {
+            "type": "message",
+            "text": encrypted_msg,
+            "target": chat_screen.current_partner,
+            "hwid": self.network.hwid
+        }
+        
+        # Başarıyla gönderilirse balonu kendi ekranına da ekle
+        if self.network.send_data(payload):
+            chat_screen.chat_list.add_widget(ChatBubble(text=raw_msg, sender="me"))
+            chat_screen.msg_input.text = ""
+
+if __name__ == "__main__":
+    KryptexApp().run()
